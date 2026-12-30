@@ -1,59 +1,84 @@
-# /www/wwwroot/frontend-forest/
-
-name: Deploy
-
+name: Studio checks (frontend-forest)
 on:
   push:
-    branches:
-      - main
+  pull_request:
   workflow_dispatch:
 
-concurrency:
-  group: deploy-frontend-forest
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
+  classify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.policy.outputs.kind }}
     steps:
-      - uses: actions/checkout@v7.0.1
-
-      - uses: pnpm/setup@v3.2.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          runtime: node@lts
-          cache: true
-          install: false
+          persist-credentials: false
+          fetch-depth: 0
+      - run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - id: policy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          kind=$(python3 -B .github/scripts/classify_changes.py "$BASE" "$GITHUB_SHA")
+          case "$kind" in app|docs|review) ;; *) exit 1 ;; esac
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
 
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.13.0
+          package-manager-cache: false
+      - run: npm install --global "$(node -p 'require("./package.json").packageManager')"
       - run: pnpm install --frozen-lockfile
-
+      - run: pnpm lint
+      - run: pnpm test
       - run: pnpm build
+      - run: pnpm run test:browser
 
-      - run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
-
-      - run: |
-          tar -czf dist.tar.gz -C dist/ .
-          cp .github/scripts/frontend_forest_deploy.py frontend_forest_deploy.py
-
-      - uses: appleboy/scp-action@v1.0.0
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USERNAME }}
-          key: ${{ secrets.SERVER_SSH_KEY }}
-          fingerprint: ${{ secrets.SERVER_HOST_FINGERPRINT }}
-          port: 22
-          source: dist.tar.gz,frontend_forest_deploy.py
-          target: /www/.frontend-forest-deploy/incoming/${{ github.run_id }}-${{ github.run_attempt }}/
-
-      - uses: appleboy/ssh-action@v1.2.5
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USERNAME }}
-          key: ${{ secrets.SERVER_SSH_KEY }}
-          fingerprint: ${{ secrets.SERVER_HOST_FINGERPRINT }}
-          port: 22
-          script: |
-            set -eu
-            release='${{ github.run_id }}-${{ github.run_attempt }}'
-            cd "/www/.frontend-forest-deploy/incoming/$release"
-            python3 -B frontend_forest_deploy.py publish /www/wwwroot/frontend-forest "$release" dist.tar.gz
-            rm -f -- dist.tar.gz || printf '%s\n' '发布已切换，归档清理失败' >&2
+  studio-verify:
+    if: always()
+    needs: [classify, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Validate required checks
+        shell: bash
+        env:
+          CLASSIFY: ${{ needs.classify.result }}
+          VERIFY: ${{ needs.verify.result }}
+          KIND: ${{ needs.classify.outputs.kind }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          REVIEWED: ${{ vars.STUDIO_REVIEWED_PAIR }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ATTEMPT: ${{ github.run_attempt }}
+          FORCED: ${{ toJSON(github.event.forced) }}
+        run: |
+          set -euo pipefail
+          [[ "$CLASSIFY" == success && "$VERIFY" == success ]] || exit 1
+          case "$KIND" in
+            docs|app) ;;
+            review)
+              if [[ "$EVENT" == pull_request ]]; then
+                [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+                [[ "$REVIEWED" == "$BASE:$HEAD_SHA" ]] || exit 1
+              fi ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$KIND" == app && "$EVENT" == push && "$REF" == refs/heads/main &&
+                "$ATTEMPT" == 1 && "$FORCED" == false ]]; then
+            echo candidate
+          else
+            echo checks-only
+          fi
