@@ -45,6 +45,9 @@ class SiteTest(unittest.TestCase):
         self.app = site.Site(root, self.live, 'forest', A, site.fingerprint(ORIGINAL), lambda files: None)
 
     def send(self, mode='verify', seq=1, old=A, parent=D, rev=B, data=ORIGINAL):
+        if old == A and mode in ('verify', 'apply'):
+            mode = 'seed-' + mode
+            data = {'index.html': data['index.html'], 'studio-tree.sha256.txt': site.fingerprint(data).encode()}
         return self.app.request(f'studio-v1 forest {mode} {seq} {old} {parent} {rev}', packet(data))
 
     def activate(self):
@@ -68,6 +71,47 @@ class SiteTest(unittest.TestCase):
                     'studio-v1 forest rollback', 'studio-v1 forest status\n', 'studio-v1 forest apply']:
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
                 self.app.request(cmd, None)
+        self.assertFalse(self.record.exists())
+
+    def test_delayed_full_packet_after_verification(self):
+        self.activate()
+        self.app.save(61, 'verify', B, A, None, site.fingerprint(ORIGINAL), None)
+        with self.assertRaises(ValueError):
+            self.app.request(f'studio-v1 forest apply 65 {A} {B} {C}', packet(MARKED))
+        self.assertEqual(self.app.receipt()['run'], 61)
+        self.assertEqual(self.live.resolve(), self.releases / A)
+        self.assertEqual(site.read_tree(self.live.resolve()), ORIGINAL)
+
+    def test_seed_transfer(self):
+        def small(data):
+            return {'index.html': data['index.html'], 'studio-tree.sha256.txt': site.fingerprint(data).encode()}
+        self.assertEqual(self.send('seed-verify', data=small(ORIGINAL)), 'VERIFIED ' + A)
+        self.live.rename(self.releases / A)
+        (self.web / 'current').symlink_to('releases/' + A)
+        self.live.symlink_to(self.web / 'current')
+        self.assertEqual(self.send('seed-verify', 2, A, B, D, small(ORIGINAL)), 'VERIFIED ' + A)
+        damaged = small({**MARKED, 'assets/a.js': b'changed'})
+        stale = small({**MARKED, 'index.html': b'unexpected'})
+        for data in (damaged, stale, dict(small(MARKED), extra=b'x'), MARKED, small(ORIGINAL)):
+            with self.assertRaises(ValueError):
+                self.send('seed-apply', 3, A, D, C, data)
+        with self.assertRaises(ValueError):
+            self.send('seed-apply', 3, A, B, C, small(MARKED))
+        self.assertEqual(self.app.receipt()['run'], 2)
+        self.assertEqual(self.send('seed-apply', 3, A, D, C, small(MARKED)), 'DEPLOYED ' + C)
+        self.assertEqual(site.read_tree(self.live.resolve()), MARKED)
+        self.assert_clean(C, A)
+        for mode in ('seed-apply', 'seed-verify'):
+            with self.assertRaises(ValueError):
+                self.send(mode, 4, C, C, E, small(MARKED))
+        self.assertEqual(self.send('apply', 4, C, C, E, {**MARKED, 'assets/a.js': b'new'}), 'DEPLOYED ' + E)
+        self.assert_clean(E, C)
+
+    def test_seed_rejects_unlisted_file(self):
+        for data in (ORIGINAL, {**ORIGINAL, 'studio-tree.sha256.txt': site.fingerprint(ORIGINAL).encode()},
+                     {'index.html': ORIGINAL['index.html'], 'studio-tree.sha256.txt': b'0' * 64}):
+            with self.assertRaises(ValueError):
+                self.send('seed-verify', data=data)
         self.assertFalse(self.record.exists())
 
     def test_first_verify_and_apply(self):
