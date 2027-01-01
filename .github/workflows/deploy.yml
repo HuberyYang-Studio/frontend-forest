@@ -1,4 +1,4 @@
-name: Studio checks (frontend-forest)
+name: Studio forest
 on:
   push:
   pull_request:
@@ -28,6 +28,10 @@ jobs:
           echo "kind=$kind" >> "$GITHUB_OUTPUT"
 
   verify:
+    needs: classify
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -44,14 +48,34 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm run test:browser
+      - name: Check the static package
+        id: package
+        run: |
+          python3 -B .github/scripts/pack_site.py dist site.zip forest
+          echo "digest=$(sha256sum site.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.run_attempt == '1' && !github.event.forced && !github.event.created && !github.event.deleted &&
+          (needs.classify.outputs.kind == 'app' ||
+           (needs.classify.outputs.kind == 'review' && github.event.before == 'e41b4fa29af031fc7effd250599e48d979fa9d67'))
+        with:
+          name: forest-${{ github.sha }}-${{ github.run_id }}
+          path: site.zip
+          if-no-files-found: error
+          retention-days: 1
 
   studio-verify:
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
     if: always()
     needs: [classify, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
       - name: Validate required checks
+        id: gate
         shell: bash
         env:
           CLASSIFY: ${{ needs.classify.result }}
@@ -64,6 +88,8 @@ jobs:
           REF: ${{ github.ref }}
           ATTEMPT: ${{ github.run_attempt }}
           FORCED: ${{ toJSON(github.event.forced) }}
+          CREATED: ${{ toJSON(github.event.created) }}
+          DELETED: ${{ toJSON(github.event.deleted) }}
         run: |
           set -euo pipefail
           [[ "$CLASSIFY" == success && "$VERIFY" == success ]] || exit 1
@@ -76,9 +102,102 @@ jobs:
               fi ;;
             *) exit 1 ;;
           esac
-          if [[ "$KIND" == app && "$EVENT" == push && "$REF" == refs/heads/main &&
-                "$ATTEMPT" == 1 && "$FORCED" == false ]]; then
-            echo candidate
-          else
-            echo checks-only
+          mode=skip
+          if [[ "$EVENT" == push && "$REF" == refs/heads/main && "$ATTEMPT" == 1 &&
+                "$FORCED" == false && "$CREATED" == false && "$DELETED" == false ]]; then
+            if [[ "$BASE" == e41b4fa29af031fc7effd250599e48d979fa9d67 && "$KIND" != docs ]]; then
+              # 首次接入只核验同版制品，分类结果无法覆盖此限制。
+              mode=verify
+            elif [[ "$KIND" == app ]]; then
+              mode=apply
+            fi
           fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  release:
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' &&
+      (needs.studio-verify.outputs.mode == 'apply' || needs.studio-verify.outputs.mode == 'verify')
+    needs: [studio-verify, verify]
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: production-forest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify or publish the exact checked package
+        shell: bash
+        env:
+          MODE: ${{ needs.studio-verify.outputs.mode }}
+          PARENT: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          HOST: ${{ secrets.STUDIO_SSH_HOST }}
+          KEY: ${{ secrets.STUDIO_SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.STUDIO_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          private=$KEY
+          known=$KNOWN_HOSTS
+          host=$HOST
+          access=$GH_TOKEN
+          unset KEY KNOWN_HOSTS HOST GH_TOKEN
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
+          [[ "$GITHUB_REPOSITORY" == HuberyYang-Studio/frontend-forest && "$MODE" =~ ^(apply|verify)$ ]] || exit 1
+          [[ "$PARENT" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_RUN_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && -f site.zip && ! -L site.zip && $(sha256sum site.zip | cut -d' ' -f1) == "$DIGEST" ]] || exit 1
+          [[ "$host" =~ ^[0-9.]+$ && -n "$private" && "$known" == "$host ssh-ed25519 "* ]] || exit 1
+          check_main() {
+            local current
+            current=$(GH_TOKEN=$access gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            [[ "$current" == "$GITHUB_SHA" ]] || { echo 'main 已更新，停止旧任务'; exit 1; }
+          }
+          check_main
+          temp=$(mktemp -d)
+          pid=
+          cleanup() {
+            if [[ -n "$pid" ]]; then
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            fi
+            rm -f -- "$temp/known_hosts" "$temp/agent"
+            rmdir -- "$temp"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' HUP INT TERM
+          printf '%s\n' "$known" > "$temp/known_hosts"
+          export SSH_AUTH_SOCK="$temp/agent"
+          ssh-agent -D -a "$SSH_AUTH_SOCK" >/dev/null 2>&1 &
+          pid=$!
+          for _ in {1..100}; do
+            if [[ -S "$SSH_AUTH_SOCK" ]]; then break; fi
+            sleep 0.05
+          done
+          [[ -S "$SSH_AUTH_SOCK" ]] || exit 1
+          printf '%s\n' "$private" | ssh-add -t 300 - 2>/dev/null
+          unset private known
+          remote=(ssh -T -F /dev/null -o BatchMode=yes -o IdentityFile=none -o PreferredAuthentications=publickey
+                  -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null
+                  -o HostKeyAlgorithms=ssh-ed25519 -o PubkeyAcceptedAlgorithms=rsa-sha2-512,rsa-sha2-256
+                  -o UpdateHostKeys=no -o ClearAllForwardings=yes -o ForwardAgent=no -o ConnectTimeout=15 "studio-forest@$host")
+          state=$("${remote[@]}" 'studio-v1 forest status' </dev/null)
+          [[ "$state" =~ ^CURRENT\ ([a-f0-9]{40})$ ]] || exit 1
+          base=${BASH_REMATCH[1]}
+          check_main
+          unset access
+          result=$("${remote[@]}" "studio-v1 forest $MODE $GITHUB_RUN_NUMBER $base $PARENT $GITHUB_SHA" < site.zip)
+          if [[ "$MODE" == verify ]]; then
+            [[ "$result" == "VERIFIED $base" && "$base" == 1e23d4a36495f34f3ad88b29c7fe4cd4520a1365 ]] || exit 1
+          elif [[ "$base" == 1e23d4a36495f34f3ad88b29c7fe4cd4520a1365 ]]; then
+            [[ "$result" == "DEPLOYED $GITHUB_SHA" ]] || exit 1
+          else
+            [[ "$result" == "DEPLOYED $GITHUB_SHA" || "$result" == "UNCHANGED $base" ]] || exit 1
+          fi
+          printf '%s\n' "$result" | tee -a "$GITHUB_STEP_SUMMARY"
