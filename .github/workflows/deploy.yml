@@ -51,18 +51,20 @@ jobs:
       - name: Check the static package
         id: package
         run: |
-          python3 -B .github/scripts/pack_site.py dist site.zip forest
-          echo "digest=$(sha256sum site.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          python3 -B .github/scripts/pack_site.py dist site.zip forest initial.zip
+          echo "digest=$(sha256sum site.zip initial.zip | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
         if: >-
           github.event_name == 'push' && github.ref == 'refs/heads/main' &&
           github.run_attempt == '1' && !github.event.forced && !github.event.created && !github.event.deleted &&
           (needs.classify.outputs.kind == 'app' ||
-           (needs.classify.outputs.kind == 'review' && github.event.before == 'e41b4fa29af031fc7effd250599e48d979fa9d67'))
+           (needs.classify.outputs.kind == 'review' && github.event.before == '774f7a7f667b5ad8141ec8524988185fe7e857cc'))
         with:
           name: forest-${{ github.sha }}-${{ github.run_id }}
-          path: site.zip
+          path: |
+            site.zip
+            initial.zip
           if-no-files-found: error
           retention-days: 1
 
@@ -105,7 +107,7 @@ jobs:
           mode=skip
           if [[ "$EVENT" == push && "$REF" == refs/heads/main && "$ATTEMPT" == 1 &&
                 "$FORCED" == false && "$CREATED" == false && "$DELETED" == false ]]; then
-            if [[ "$BASE" == e41b4fa29af031fc7effd250599e48d979fa9d67 && "$KIND" != docs ]]; then
+            if [[ "$BASE" == 774f7a7f667b5ad8141ec8524988185fe7e857cc && "$KIND" != docs ]]; then
               # 首次接入只核验同版制品，分类结果无法覆盖此限制。
               mode=verify
             elif [[ "$KIND" == app ]]; then
@@ -152,7 +154,7 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
           [[ "$GITHUB_REPOSITORY" == HuberyYang-Studio/frontend-forest && "$MODE" =~ ^(apply|verify)$ ]] || exit 1
           [[ "$PARENT" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_RUN_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
-          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && -f site.zip && ! -L site.zip && $(sha256sum site.zip | cut -d' ' -f1) == "$DIGEST" ]] || exit 1
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && -f site.zip && ! -L site.zip && -f initial.zip && ! -L initial.zip && $(sha256sum site.zip initial.zip | sha256sum | cut -d' ' -f1) == "$DIGEST" ]] || exit 1
           [[ "$host" =~ ^[0-9.]+$ && -n "$private" && "$known" == "$host ssh-ed25519 "* ]] || exit 1
           check_main() {
             local current
@@ -183,7 +185,7 @@ jobs:
           [[ -S "$SSH_AUTH_SOCK" ]] || exit 1
           printf '%s\n' "$private" | ssh-add -t 300 - 2>/dev/null
           unset private known
-          remote=(ssh -T -F /dev/null -o BatchMode=yes -o IdentityFile=none -o PreferredAuthentications=publickey
+          remote=(ssh -C -T -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -F /dev/null -o BatchMode=yes -o IdentityFile=none -o PreferredAuthentications=publickey
                   -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null
                   -o HostKeyAlgorithms=ssh-ed25519 -o PubkeyAcceptedAlgorithms=rsa-sha2-512,rsa-sha2-256
                   -o UpdateHostKeys=no -o ClearAllForwardings=yes -o ForwardAgent=no -o ConnectTimeout=15 "studio-forest@$host")
@@ -191,8 +193,14 @@ jobs:
           [[ "$state" =~ ^CURRENT\ ([a-f0-9]{40})$ ]] || exit 1
           base=${BASH_REMATCH[1]}
           check_main
+          packet=site.zip
+          operation=$MODE
+          if [[ "$base" == 1e23d4a36495f34f3ad88b29c7fe4cd4520a1365 ]]; then
+            operation=seed-$MODE
+            packet=initial.zip
+          fi
           unset access
-          result=$("${remote[@]}" "studio-v1 forest $MODE $GITHUB_RUN_NUMBER $base $PARENT $GITHUB_SHA" < site.zip)
+          result=$("${remote[@]}" "studio-v1 forest $operation $GITHUB_RUN_NUMBER $base $PARENT $GITHUB_SHA" < "$packet")
           if [[ "$MODE" == verify ]]; then
             [[ "$result" == "VERIFIED $base" && "$base" == 1e23d4a36495f34f3ad88b29c7fe4cd4520a1365 ]] || exit 1
           elif [[ "$base" == 1e23d4a36495f34f3ad88b29c7fe4cd4520a1365 ]]; then

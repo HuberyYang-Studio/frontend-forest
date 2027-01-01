@@ -209,16 +209,23 @@ class Site:
         if cmd == prefix + 'status':
             with self.lock():
                 return 'CURRENT ' + self.snapshot()[1]
-        match = re.fullmatch(r'(verify|apply) ([1-9][0-9]{0,17}) ' + ' '.join(['(' + SHA + ')'] * 3),
+        match = re.fullmatch(r'(seed-)?(verify|apply) ([1-9][0-9]{0,17}) ' + ' '.join(['(' + SHA + ')'] * 3),
                              cmd[len(prefix):])
         need(match)
-        mode, number, base, parent, target = match.groups()
+        seed, mode, number, base, parent, target = match.groups()
         run = int(number)
+        need(bool(seed) == (base == self.initial))
         files = unpack(stream)
         with self.lock(), finish_transaction():
             row, active, previous, original, switched = self.snapshot()
             need(active == base and target not in (active, previous))
             need(not row or run > row['run'])
+            if seed:
+                # 首次接入复用同一把锁下读出的文件。整站指纹包含每个路径和内容。
+                need(not previous and active == self.initial and set(files) == {'index.html', 'studio-tree.sha256.txt'})
+                rebuilt = {**original, 'index.html': files['index.html']}
+                need(fingerprint(rebuilt).encode() == files['studio-tree.sha256.txt'])
+                files = rebuilt
             current_tree = fingerprint(original)
             backup = row['backup'] if row else None
             self.check(original)
@@ -331,7 +338,7 @@ def health_paths(files, checks, require_entry=False):
 
 def run():
     os.umask(0o022)
-    signal.alarm(180)
+    signal.alarm(480)
     control = Path(__file__).resolve().with_suffix('.json')
     need(control.stat().st_uid == 0 and not control.stat().st_mode & 0o022)
     cfg = json.loads(control.read_bytes())

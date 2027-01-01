@@ -14,7 +14,7 @@
 
 [工作流](../.github/workflows/deploy.yml)在合入 `main` 后只对应用变更自动发布。双语 README 和两张封面只做检查。流程、依赖或未识别的改动需核对本次 PR 的基线与合并版本，不能通过重跑触发发布。
 
-首次接入用原版构建逐文件核对 [Deploy #54](https://github.com/HuberyYang-Studio/frontend-forest/actions/runs/51544422909)。首次切换只允许首页增加不可见的版本标识。后续发布由[接收程序](../.github/scripts/studio_publish.py)校验版本和空间，切换后核对首页、脚本及样式。相同内容不切换，探活失败自动恢复。稳态保留当前版和上一版。
+首次接入用原版构建逐文件核对 [Deploy #54](https://github.com/HuberyYang-Studio/frontend-forest/actions/runs/51544422909)。首次接入传输首页和完整构建的指纹，接收程序用原站文件复算整站指纹。首次切换只允许首页增加不可见的版本标识。业务更新传输完整构建包。后续发布由[接收程序](../.github/scripts/studio_publish.py)校验版本和空间，切换后核对首页、脚本及样式。相同内容不切换，探活失败自动恢复。稳态保留当前版和上一版。
 
 如有异常，先核对运行号、在役指针和回执。仅管理员可按在役版本发起紧急回退，回退后暂停自动写入并复核。历史部署脚本只用于追溯旧版本。
 
